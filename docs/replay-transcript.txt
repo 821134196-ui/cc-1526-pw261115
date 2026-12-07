@@ -1,0 +1,350 @@
+==============================================================================
+ opsctl 故障重放 · 批准 / 执行 / 验证 · 同服务并发变更与归档保护
+==============================================================================
+  重放工作目录                 /workspace/run/replay
+  虚拟时钟起点                 2026-12-08T09:00:00+08:00
+  场景顺序                   ① 审批延迟（E1 紧急修复落地并归档）→ ② 执行回执丢失（verify 对账）→ ③ 紧急窗口结束（E2 被拒）→ 归档守卫阻止危险回滚 → scoped 回滚
+
+──────────────────────────────────────────────────────────────────────────────
+[01/28] 准备：把虚拟时钟固定到演练起点
+  ▸ $ /workspace/opsconsole/main.py --workdir /workspace/run/replay --virtual-clock clock init --at 2026-12-08T09:00:00+08:00
+  ✓ 虚拟时钟已设置为 2026-12-08T09:00:00+08:00
+──────────────────────────────────────────────────────────────────────────────
+[02/28] 初始化测试服务 test-svc（真实 config.json + 效果台账）
+  ▸ $ /workspace/opsconsole/main.py --workdir /workspace/run/replay --virtual-clock init
+  ▸ $ python3 /workspace/bin/testsvc --root /workspace/run/replay/lab/test-svc init
+  ✓ 测试服务 test-svc 已初始化：/workspace/run/replay/lab/test-svc/config.json
+  基线版本                   v1
+  基线配置                   {'circuit': 'closed', 'max_replicas': 3, 'rate_limit_qps': 100, 'timeout_ms': 1000}
+──────────────────────────────────────────────────────────────────────────────
+[03/28] 创建普通变更 N1：timeout 1000→2500，同时计划把 rate_limit 100→150
+  ▸ $ /workspace/opsconsole/main.py --workdir /workspace/run/replay --virtual-clock new normal --id N1 --title '调整 test-svc 超时与限流基线' --set timeout_ms=2500 --set rate_limit_qps=150 --by alice --reason '日常容量 tuning，建单基线 v1'
+  ▸ $ python3 /workspace/bin/testsvc --root /workspace/run/replay/lab/test-svc show
+  ▸ $ python3 /workspace/bin/testsvc --root /workspace/run/replay/lab/test-svc snapshot --tag baseline-N1
+  ✓ 普通变更单 N1 已创建（状态 DRAFT，rev1）
+  键               建单时生效值  计划目标值
+  --------------  ------  -----
+  timeout_ms      1000    2500 
+  rate_limit_qps  100     150  
+    建单基线快照: /workspace/run/replay/lab/test-svc/snapshots/snap-001-baseline-N1.json
+
+── 两段确认流程 ──────────────────────────────────────────────────────────────────
+  第 1 段（审批）: opsctl approve N1 --by <审批人>
+  第 2 段（执行确认）: opsctl confirm N1 --by <操作人>
+  执行: opsctl exec N1   验证: opsctl verify N1
+──────────────────────────────────────────────────────────────────────────────
+[04/28] 普通变更 · 第一段确认（审批批准）
+  ▸ $ /workspace/opsconsole/main.py --workdir /workspace/run/replay --virtual-clock approve N1 --by bob-approver --note '变更单已评审，批准；第二段执行确认待值班操作人'
+  ✓ N1 第一段确认完成（审批人 bob-approver，rev1）→ 状态 APPROVED
+  等待第二段执行确认: opsctl confirm N1 --by <操作人>
+──────────────────────────────────────────────────────────────────────────────
+[05/28] 节拍① 审批延迟：第二段执行确认迟迟未到，时钟推进 150s
+  ▸ $ /workspace/opsconsole/main.py --workdir /workspace/run/replay --virtual-clock clock advance 150
+  ✓ 虚拟时钟推进 +150s → 2026-12-08T09:02:30+08:00
+──────────────────────────────────────────────────────────────────────────────
+[06/28] 故障发生：创建紧急变更 E1（限流过低导致 5xx），窗口 90s、范围仅限 rate_limit_qps
+  ▸ $ /workspace/opsconsole/main.py --workdir /workspace/run/replay --virtual-clock emergency create --id E1 --title '紧急热修：rate_limit_qps 过低引发 5xx 激增' --set rate_limit_qps=400 --ttl 90 --scope-keys rate_limit_qps --by oncall-dave --reason 'P1 告警：5xx 率 12%，需立即提限流'
+  ▸ $ python3 /workspace/bin/testsvc --root /workspace/run/replay/lab/test-svc show
+  ✓ 紧急变更单 E1 已创建（状态 EM_ARMED）
+  变更补丁                   {'rate_limit_qps': 400}
+  允许范围(键)                ['rate_limit_qps']
+  窗口                     2026-12-08T09:02:30+08:00  →  2026-12-08T09:04:00+08:00（90s）
+  破窗执行（窗口内）: opsctl emergency exec E1 --break-glass --by oncall-dave
+──────────────────────────────────────────────────────────────────────────────
+[07/28] 紧急执行 E1（break-glass，窗口内、范围内）——实际命令落盘
+  ▸ $ /workspace/opsconsole/main.py --workdir /workspace/run/replay --virtual-clock emergency exec E1 --break-glass --by oncall-dave
+  ▸ $ python3 /workspace/bin/testsvc --root /workspace/run/replay/lab/test-svc show
+  ▸ $ python3 /workspace/bin/testsvc --root /workspace/run/replay/lab/test-svc snapshot --tag pre-E1-a1
+  ▸ $ python3 /workspace/bin/testsvc --root /workspace/run/replay/lab/test-svc patch --patch '{"rate_limit_qps": 400}' --source E1 --note '紧急热修：rate_limit_qps 过低引发 5xx 激增'
+  ✓ 紧急变更 E1 已执行并生效：effect #1 → config v2
+  补丁                     {'rate_limit_qps': 400}
+  生效后                    {'circuit': 'closed', 'max_replicas': 3, 'rate_limit_qps': 400, 'timeout_ms': 1000}
+  下一步: opsctl verify E1 && opsctl archive E1
+──────────────────────────────────────────────────────────────────────────────
+[08/28] 验证 E1：以生效配置与效果台账确认热修生效
+  ▸ $ /workspace/opsconsole/main.py --workdir /workspace/run/replay --virtual-clock verify E1
+  ▸ $ python3 /workspace/bin/testsvc --root /workspace/run/replay/lab/test-svc show
+  ▸ $ python3 /workspace/bin/testsvc --root /workspace/run/replay/lab/test-svc effects --source E1
+  ✓ E1 验证通过：当前生效配置与预期一致（effect #1, v2）
+  执行前 → 执行后              {'circuit': 'closed', 'max_replicas': 3, 'rate_limit_qps': 100, 'timeout_ms': 1000}  →  {'circuit': 'closed', 'max_replicas': 3, 'rate_limit_qps': 400, 'timeout_ms': 1000}
+  单据状态                   EM_VERIFIED
+──────────────────────────────────────────────────────────────────────────────
+[09/28] 事后归档 E1：固化修复后配置、计算指纹，形成受保护基线 ARC-E1
+  ▸ $ /workspace/opsconsole/main.py --workdir /workspace/run/replay --virtual-clock archive E1 --by audit-bot
+  ▸ $ python3 /workspace/bin/testsvc --root /workspace/run/replay/lab/test-svc effects --source E1
+  ▸ $ python3 /workspace/bin/testsvc --root /workspace/run/replay/lab/test-svc show
+  ▸ $ cp /workspace/run/replay/lab/test-svc/config.json /workspace/run/replay/state/archive/snapshots/ARC-E1.post.json
+  ▸ $ sha256sum /workspace/run/replay/state/archive/snapshots/ARC-E1.post.json
+  ✓ 紧急修复 E1 已事后归档为 ARC-E1（不可变受保护基线）
+  保护键                    ['rate_limit_qps']
+  归档补丁                   {'rate_limit_qps': 400}
+  窗口结束                   2026-12-08T09:04:00+08:00
+  后快照                    /workspace/run/replay/state/archive/snapshots/ARC-E1.post.json
+  sha256                 2596fd74a78b43cb7887793eba5ebd804abbac6d8613580b5d61babbf812a125
+    此后任何回滚若会把保护键改回旧值，将被归档守卫阻止。
+──────────────────────────────────────────────────────────────────────────────
+[10/28] 审批延迟结束：N1 的第二段执行确认延迟到达（此时生效状态已不是建单基线）
+  ▸ $ /workspace/opsconsole/main.py --workdir /workspace/run/replay --virtual-clock clock advance 50
+  ✓ 虚拟时钟推进 +50s → 2026-12-08T09:03:20+08:00
+──────────────────────────────────────────────────────────────────────────────
+[11/28] 普通变更 · 第二段确认（执行授权）
+  ▸ $ /workspace/opsconsole/main.py --workdir /workspace/run/replay --virtual-clock confirm N1 --by carol-operator --note '延迟的执行确认到达；尚未意识到 E1 已改同一键'
+  ✓ N1 第二段确认完成（操作人 carol-operator）→ 状态 CONFIRMED，可以执行
+  执行: opsctl exec N1
+──────────────────────────────────────────────────────────────────────────────
+[12/28] 执行 N1：基于已生效状态冲突查找 → 发现 rate_limit 已被 E1 改为 400，阻止
+  ▸ $ /workspace/opsconsole/main.py --workdir /workspace/run/replay --virtual-clock exec N1
+  ▸ $ python3 /workspace/bin/testsvc --root /workspace/run/replay/lab/test-svc show
+  ✗ [3] 基于已生效状态发现 1 处冲突，N1 执行已阻止（未运行任何变更命令）；请 rebase 重整计划后重新确认
+
+── 基于已生效状态的冲突报告 ────────────────────────────────────────────────────────────
+    · [KEY_DRIFT] 键 rate_limit_qps
+  计划基线值                  100
+  当前生效值                  400
+  计划目标值                  150
+  当前配置来源                 E1
+  归档保护                   ARC-E1（紧急单 E1）
+    报告已归档: /workspace/run/replay/state/conflicts/N1-exec-20261208T0903200800.json
+──────────────────────────────────────────────────────────────────────────────
+[13/28] 冲突处置：rebase N1，剔除被紧急修复占用的 rate_limit_qps，仅保留 timeout
+  ▸ $ /workspace/opsconsole/main.py --workdir /workspace/run/replay --virtual-clock rebase N1 --drop-key rate_limit_qps --by carol-operator --note 'E1/ARC-E1 已将限流提至 400 且归档保护；N1 rev2 不再触碰该键'
+  ▸ $ python3 /workspace/bin/testsvc --root /workspace/run/replay/lab/test-svc show
+  ✓ N1 已重整为 rev2，两段确认已重置
+  剔除键             原计划目标  当前生效值  当前来源/归档    
+  --------------  -----  -----  -----------
+  rate_limit_qps  150    400    E1 / ARC-E1
+  保留目标键       重整后基线(生效值)  目标值 
+  ----------  ----------  ----
+  timeout_ms  1000        2500
+  请重新完成两段确认: opsctl approve N1 && opsctl confirm N1
+──────────────────────────────────────────────────────────────────────────────
+[14/28] 修订后重新进行第一段确认（审批）
+  ▸ $ /workspace/opsconsole/main.py --workdir /workspace/run/replay --virtual-clock approve N1 --by bob-approver --note 'rev2 移除限流键，重新审批'
+  ✓ N1 第一段确认完成（审批人 bob-approver，rev2）→ 状态 APPROVED
+  等待第二段执行确认: opsctl confirm N1 --by <操作人>
+──────────────────────────────────────────────────────────────────────────────
+[15/28] 修订后重新进行第二段确认（执行授权）
+  ▸ $ /workspace/opsconsole/main.py --workdir /workspace/run/replay --virtual-clock confirm N1 --by carol-operator --note 'rev2 重新确认执行'
+  ✓ N1 第二段确认完成（操作人 carol-operator）→ 状态 CONFIRMED，可以执行
+  执行: opsctl exec N1
+──────────────────────────────────────────────────────────────────────────────
+[16/28] 为同一事件准备第二个紧急变更 E2（副本上限 3→6），窗口 25s、范围 max_replicas
+  ▸ $ /workspace/opsconsole/main.py --workdir /workspace/run/replay --virtual-clock clock advance 15
+  ✓ 虚拟时钟推进 +15s → 2026-12-08T09:03:35+08:00
+──────────────────────────────────────────────────────────────────────────────
+[17/28] 创建 E2
+  ▸ $ /workspace/opsconsole/main.py --workdir /workspace/run/replay --virtual-clock emergency create --id E2 --title '紧急扩容预案：提高 max_replicas 上限' --set max_replicas=6 --ttl 25 --scope-keys max_replicas --by oncall-dave --reason '连接数打满，预备扩容；执行人暂时被回执对账占用'
+  ▸ $ python3 /workspace/bin/testsvc --root /workspace/run/replay/lab/test-svc show
+  ✓ 紧急变更单 E2 已创建（状态 EM_ARMED）
+  变更补丁                   {'max_replicas': 6}
+  允许范围(键)                ['max_replicas']
+  窗口                     2026-12-08T09:03:35+08:00  →  2026-12-08T09:04:00+08:00（25s）
+  破窗执行（窗口内）: opsctl emergency exec E2 --break-glass --by oncall-dave
+──────────────────────────────────────────────────────────────────────────────
+[18/28] 节拍② 执行回执丢失：执行 N1 rev2（命令真实执行），注入回执丢失
+  ▸ $ /workspace/opsconsole/main.py --workdir /workspace/run/replay --virtual-clock exec N1 --fault lose-receipt
+  ▸ $ python3 /workspace/bin/testsvc --root /workspace/run/replay/lab/test-svc show
+  ▸ $ python3 /workspace/bin/testsvc --root /workspace/run/replay/lab/test-svc snapshot --tag pre-N1-a1
+  ▸ $ python3 /workspace/bin/testsvc --root /workspace/run/replay/lab/test-svc patch --patch '{"timeout_ms": 2500}' --source N1 --note '调整 test-svc 超时与限流基线'
+  ⚠ 执行回执丢失：命令已发出，确认回执未返回（副作用可能已生效）
+  ⚠ [7] N1 第 1 次执行的实际命令已派发，但执行回执丢失；请运行 `opsctl verify N1` 依据生效配置与效果台账对账
+{
+  "kind": "receipt_lost",
+  "cr_id": "N1",
+  "attempt": 1
+}
+──────────────────────────────────────────────────────────────────────────────
+[19/28] 验证 N1：不盲目重跑，读取生效配置+效果台账对账，重建回执并确认
+  ▸ $ /workspace/opsconsole/main.py --workdir /workspace/run/replay --virtual-clock verify N1
+  ▸ $ python3 /workspace/bin/testsvc --root /workspace/run/replay/lab/test-svc show
+  ▸ $ python3 /workspace/bin/testsvc --root /workspace/run/replay/lab/test-svc effects --source N1
+回执对账：N1 丢失的执行回执已依据已生效状态重建
+  ✓ 效果台账 #2（config v3）证明命令确已生效，未重复执行
+  对账依据                   config.json 当前值 + effects.jsonl
+  执行前                    {'circuit': 'closed', 'max_replicas': 3, 'rate_limit_qps': 400, 'timeout_ms': 1000}
+  执行后                    {'circuit': 'closed', 'max_replicas': 3, 'rate_limit_qps': 400, 'timeout_ms': 2500}
+  重建回执                   /workspace/run/replay/state/receipts/N1-attempt1.reconstructed.json
+  单据状态                   VERIFIED
+──────────────────────────────────────────────────────────────────────────────
+[20/28] 节拍③ 紧急窗口结束：时钟推进 30s（越过 E1 的 240s 与 E2 的 240s 截止）
+  ▸ $ /workspace/opsconsole/main.py --workdir /workspace/run/replay --virtual-clock clock advance 30
+  ✓ 虚拟时钟推进 +30s → 2026-12-08T09:04:05+08:00
+──────────────────────────────────────────────────────────────────────────────
+[21/28] 窗口结束后尝试迟到执行 E2 → 紧急门禁拒绝，命令不派发，E2 标记 EXPIRED
+  ▸ $ /workspace/opsconsole/main.py --workdir /workspace/run/replay --virtual-clock emergency exec E2 --break-glass --by oncall-dave
+  ✗ [5] 紧急窗口已于 2026-12-08T09:04:00+08:00 结束（当前 2026-12-08T09:04:05+08:00）；E2 标记为 EXPIRED，执行被拒绝且未运行任何命令
+
+── 紧急变更门禁 ──────────────────────────────────────────────────────────────────
+  stage                  emergency-window-gate
+  cr_id                  E2
+  at                     2026-12-08T09:04:05+08:00
+  reason                 EMERGENCY_WINDOW_EXPIRED
+  opened_at              2026-12-08T09:03:35+08:00
+  closes_at              2026-12-08T09:04:00+08:00
+  now                    2026-12-08T09:04:05+08:00
+  ttl_seconds            25
+  conflicts              [{'type': 'EMERGENCY_WINDOW_EXPIRED', 'key': None, 'detail': '紧急授权窗口已结束，执行命令未派发'}]
+  note                   紧急授权窗口已结束，执行命令未派发
+  report_path            /workspace/run/replay/state/conflicts/E2-window-expired-20261208T0904050800.json
+──────────────────────────────────────────────────────────────────────────────
+[22/28] 回滚前仪表盘：查看当前生效配置与全部单据状态
+  ▸ $ /workspace/opsconsole/main.py --workdir /workspace/run/replay --virtual-clock status
+  ▸ $ python3 /workspace/bin/testsvc --root /workspace/run/replay/lab/test-svc show
+opsctl 控制台 · test-svc
+  工作目录                   /workspace/run/replay
+  时钟                     virtual · 2026-12-08T09:04:05+08:00
+
+── 已生效配置 ───────────────────────────────────────────────────────────────────
+  config_version         v3（last_source=N1）
+  键               值     
+  --------------  ------
+  circuit         closed
+  max_replicas    3     
+  rate_limit_qps  400   
+  timeout_ms      2500  
+
+── 变更单（3） ──────────────────────────────────────────────────────────────────
+  ID  类型         状态           标题                               创建时间                     
+  --  ---------  -----------  -------------------------------  -------------------------
+  N1  normal     VERIFIED     调整 test-svc 超时与限流基线              2026-12-08T09:00:00+08:00
+  E1  emergency  EM_ARCHIVED  紧急热修：rate_limit_qps 过低引发 5xx 激增  2026-12-08T09:02:30+08:00
+  E2  emergency  EM_EXPIRED   紧急扩容预案：提高 max_replicas 上限        2026-12-08T09:03:35+08:00
+
+── 归档（1）· 冲突报告（2） ──────────────────────────────────────────────────────────
+  ✓ ARC-E1 ← E1 保护 ['rate_limit_qps']
+──────────────────────────────────────────────────────────────────────────────
+[23/28] 危险的普通回滚：按旧预案用 N1 建单基线快照整份恢复（会把 E1 的 400 改回 100）
+  ▸ $ /workspace/opsconsole/main.py --workdir /workspace/run/replay --virtual-clock rollback N1 --mode baseline-snapshot --by carol-operator --reason '沿用旧 runbook：恢复 N1 建单前整份配置'
+  ▸ $ python3 /workspace/bin/testsvc --root /workspace/run/replay/lab/test-svc show
+  ✗ [6] 回滚 RB-N1-1（建单基线快照（旧预案的整份恢复））会把 ['rate_limit_qps'] 改回旧值并覆盖已归档紧急修复，守卫已阻止；被阻止的命令: testsvc restore --snapshot /workspace/run/replay/lab/test-svc/snapshots/snap-001-baseline-N1.json --source RB-N1-1
+
+── 基于已生效状态的冲突报告 ────────────────────────────────────────────────────────────
+    · [ARCHIVE_PROTECTED_REVERT] 键 rate_limit_qps
+  快照内旧值                  100
+  归档保留值                  400
+  会执行的命令(已阻止)            testsvc restore --snapshot /workspace/run/replay/lab/test-svc/snapshots/snap-001-baseline-N1.json --source RB-N1-1
+    报告已归档: /workspace/run/replay/state/conflicts/RB-N1-1-archive-guard-20261208T0904050800.json
+──────────────────────────────────────────────────────────────────────────────
+[24/28] 确认拦截后生效状态未变：rate_limit_qps 仍为 400（真实读取 config.json）
+  ▸ $ /workspace/opsconsole/main.py --workdir /workspace/run/replay --virtual-clock effective
+  ▸ $ python3 /workspace/bin/testsvc --root /workspace/run/replay/lab/test-svc show
+{
+  "config_version": 3,
+  "keys": {
+    "circuit": "closed",
+    "max_replicas": 3,
+    "rate_limit_qps": 400,
+    "timeout_ms": 2500
+  },
+  "last_source": "N1",
+  "service": "test-svc",
+  "updated_at": "2026-12-08T09:03:35+08:00"
+}
+──────────────────────────────────────────────────────────────────────────────
+[25/28] 合规回滚：scoped 键级回滚 RB-N1-2，仅逆向 N1 实际生效的 timeout_ms 2500→1000
+  ▸ $ /workspace/opsconsole/main.py --workdir /workspace/run/replay --virtual-clock rollback N1 --mode scoped --by carol-operator --reason '按归档守卫报告缩小回滚面，保留 E1 紧急修复'
+  ▸ $ python3 /workspace/bin/testsvc --root /workspace/run/replay/lab/test-svc effects --source N1
+  ▸ $ python3 /workspace/bin/testsvc --root /workspace/run/replay/lab/test-svc show
+  ▸ $ python3 /workspace/bin/testsvc --root /workspace/run/replay/lab/test-svc snapshot --tag pre-RB-N1-2
+  ▸ $ python3 /workspace/bin/testsvc --root /workspace/run/replay/lab/test-svc patch --patch '{"timeout_ms": 1000}' --source RB-N1-2 --note 'scoped rollback of N1: 按归档守卫报告缩小回滚面，保留 E1 紧急修复'
+  ▸ $ python3 /workspace/bin/testsvc --root /workspace/run/replay/lab/test-svc show
+  ✓ 回滚单 RB-N1-2（scoped）已执行并验证 → RB_VERIFIED
+  逆向补丁                   {'timeout_ms': 1000}
+  效果台账                   #3 → config v4
+  ✓ 原变更单 N1 状态 → ROLLED_BACK（由 RB-N1-2 回滚）
+──────────────────────────────────────────────────────────────────────────────
+[26/28] 最终配置来源溯源：每个键的最终值、来源单号与效果台账证据
+  ▸ $ /workspace/opsconsole/main.py --workdir /workspace/run/replay --virtual-clock provenance
+  ▸ $ python3 /workspace/bin/testsvc --root /workspace/run/replay/lab/test-svc show
+  ▸ $ python3 /workspace/bin/testsvc --root /workspace/run/replay/lab/test-svc effects
+最终配置来源 · test-svc · config v4
+  配置键             最终值     来源                                                                              证据                                                      
+  --------------  ------  ------------------------------------------------------------------------------  --------------------------------------------------------
+  circuit         closed  基线配置（testsvc init 写入）                                                           config.json 初始版本 v1，无效果台账记录                             
+  max_replicas    3       基线配置（testsvc init 写入）                                                           config.json 初始版本 v1，无效果台账记录                             
+  rate_limit_qps  400     紧急变更 E1《紧急热修：rate_limit_qps 过低引发 5xx 激增》 → 事后归档 ARC-E1（保护键 ['rate_limit_qps']）  effects.jsonl #1 → config v2 @ 2026-12-08T09:02:30+08:00
+  timeout_ms      1000    回滚单 RB-N1-2（scoped，回滚 N1）                                                       effects.jsonl #3 → config v4 @ 2026-12-08T09:04:05+08:00
+
+── 事后归档保护 ──────────────────────────────────────────────────────────────────
+  ✓ ARC-E1 ← 紧急单 E1；保护键 ['rate_limit_qps']；指纹 2596fd74a78b43cb…
+
+── 窗口结束未生效的紧急变更 ────────────────────────────────────────────────────────────
+  ⚠ E2《紧急扩容预案：提高 max_replicas 上限》窗口已于 2026-12-08T09:04:00+08:00 结束，状态 EM_EXPIRED，未写入配置
+
+── 被守卫拦截的回滚 ────────────────────────────────────────────────────────────────
+  ✗ RB-N1-1（回滚 N1，baseline-snapshot）被阻止；涉事保护键 ['rate_limit_qps']
+    完整溯源报告已写入 /workspace/run/replay/state/provenance.json
+──────────────────────────────────────────────────────────────────────────────
+[27/28] 冲突/拦截报告清单
+  ▸ $ /workspace/opsconsole/main.py --workdir /workspace/run/replay --virtual-clock conflicts
+  · 2026-12-08T09:04:05+08:00  E2          stage=emergency-window-gate  kinds=['EMERGENCY_WINDOW_EXPIRED']
+    
+  · 2026-12-08T09:03:20+08:00  N1          stage=exec  kinds=['KEY_DRIFT']
+    
+  · 2026-12-08T09:04:05+08:00  N1          stage=rollback-archive-guard  kinds=['ARCHIVE_PROTECTED_REVERT']
+──────────────────────────────────────────────────────────────────────────────
+[28/28] 实际执行命令台账（commands.jsonl 的终端视图）
+  ▸ $ /workspace/opsconsole/main.py --workdir /workspace/run/replay --virtual-clock commands --limit 50
+  CMD       时间        结果    用途                   实际命令                                                        
+  --------  --------  ----  -------------------  ------------------------------------------------------------
+  CMD-0001  09:00:00  rc=0  初始化测试服务              python3 /workspace/bin/testsvc --root /workspace/run/repl...
+  CMD-0003  09:00:00  rc=0  读取已生效配置              python3 /workspace/bin/testsvc --root /workspace/run/repl...
+  CMD-0004  09:00:00  rc=0  配置快照 baseline-N1     python3 /workspace/bin/testsvc --root /workspace/run/repl...
+  CMD-0007  09:02:30  rc=0  读取已生效配置              python3 /workspace/bin/testsvc --root /workspace/run/repl...
+  CMD-0009  09:02:30  rc=0  读取已生效配置              python3 /workspace/bin/testsvc --root /workspace/run/repl...
+  CMD-0010  09:02:30  rc=0  配置快照 pre-E1-a1       python3 /workspace/bin/testsvc --root /workspace/run/repl...
+  CMD-0011  09:02:30  rc=0  应用配置变更 E1            python3 /workspace/bin/testsvc --root /workspace/run/repl...
+  CMD-0015  09:02:30  rc=0  读取已生效配置              python3 /workspace/bin/testsvc --root /workspace/run/repl...
+  CMD-0016  09:02:30  rc=0  读取效果台账 E1            python3 /workspace/bin/testsvc --root /workspace/run/repl...
+  CMD-0019  09:02:30  rc=0  读取效果台账 E1            python3 /workspace/bin/testsvc --root /workspace/run/repl...
+  CMD-0020  09:02:30  rc=0  读取已生效配置              python3 /workspace/bin/testsvc --root /workspace/run/repl...
+  CMD-0021  09:02:30  rc=0  归档 ARC-E1：固化紧急修复后配置  cp /workspace/run/replay/lab/test-svc/config.json /worksp...
+  CMD-0022  09:02:30  rc=0  归档 ARC-E1：计算快照指纹     sha256sum /workspace/run/replay/state/archive/snapshots/A...
+  CMD-0027  09:03:20  rc=0  读取已生效配置              python3 /workspace/bin/testsvc --root /workspace/run/repl...
+  CMD-0029  09:03:20  rc=0  读取已生效配置              python3 /workspace/bin/testsvc --root /workspace/run/repl...
+  CMD-0031  09:03:35  rc=0  读取已生效配置              python3 /workspace/bin/testsvc --root /workspace/run/repl...
+  CMD-0033  09:03:35  rc=0  读取已生效配置              python3 /workspace/bin/testsvc --root /workspace/run/repl...
+  CMD-0034  09:03:35  rc=0  配置快照 pre-N1-a1       python3 /workspace/bin/testsvc --root /workspace/run/repl...
+  CMD-0035  09:03:35  LOST  应用配置变更 N1            python3 /workspace/bin/testsvc --root /workspace/run/repl...
+  CMD-0039  09:03:35  rc=0  读取已生效配置              python3 /workspace/bin/testsvc --root /workspace/run/repl...
+  CMD-0040  09:03:35  rc=0  读取效果台账 N1            python3 /workspace/bin/testsvc --root /workspace/run/repl...
+  CMD-0043  09:04:05  rc=0  读取已生效配置              python3 /workspace/bin/testsvc --root /workspace/run/repl...
+  CMD-0045  09:04:05  rc=0  读取已生效配置              python3 /workspace/bin/testsvc --root /workspace/run/repl...
+  CMD-0047  09:04:05  rc=0  读取已生效配置              python3 /workspace/bin/testsvc --root /workspace/run/repl...
+  CMD-0049  09:04:05  rc=0  读取效果台账 N1            python3 /workspace/bin/testsvc --root /workspace/run/repl...
+  CMD-0050  09:04:05  rc=0  读取已生效配置              python3 /workspace/bin/testsvc --root /workspace/run/repl...
+  CMD-0051  09:04:05  rc=0  配置快照 pre-RB-N1-2     python3 /workspace/bin/testsvc --root /workspace/run/repl...
+  CMD-0052  09:04:05  rc=0  应用配置变更 RB-N1-2       python3 /workspace/bin/testsvc --root /workspace/run/repl...
+  CMD-0053  09:04:05  rc=0  读取已生效配置              python3 /workspace/bin/testsvc --root /workspace/run/repl...
+  CMD-0059  09:04:05  rc=0  读取已生效配置              python3 /workspace/bin/testsvc --root /workspace/run/repl...
+  CMD-0060  09:04:05  rc=0  读取效果台账 ALL           python3 /workspace/bin/testsvc --root /workspace/run/repl...
+==============================================================================
+ 重放不变量校验（直接核对落盘状态）
+  ✓ final_timeout_restored_to_baseline: True
+  ✓ emergency_rate_limit_preserved_at_400: True
+  ✓ expired_e2_max_replicas_unchanged: True
+  ✓ circuit_baseline_unchanged: True
+  ✓ archive_arc_e1_protects_rate_limit: True
+  ✓ archive_arc_e1_value_400: True
+  ✓ n1_status_rolled_back: True
+  ✓ e1_status_archived: True
+  ✓ e2_status_expired: True
+  ✓ rb_n1_1_blocked: True
+  ✓ rb_n1_2_verified: True
+  ✓ receipt_loss_reconciled: True
+  ✓ conflict_detected_before_exec: True
+  ✓ window_expiry_enforced: True
+  ✓ archive_guard_blocked_rollback: True
+  ✓ order_approval_delay_before_receipt_loss: True
+  ✓ order_receipt_loss_before_window_end: True
+  ✓ order_window_end_before_rollback_block: True
+  ✓ blocked_restore_command_never_executed: True
+  ✓ real_patch_commands_ran_e1_n1_rb: True
+  ✓ archive_cp_and_sha_ran: True
+  ✓ provenance_reports_e1_source: True
+  ✓ provenance_reports_rollback_timeout: True
+==============================================================================
+
+  ✓ 重放成功：全部步骤返回码符合预期，全部安全不变量成立。
+    机器可读摘要: /workspace/run/replay/state/replay-summary.json
+    配置来源报告: /workspace/run/replay/state/provenance.json

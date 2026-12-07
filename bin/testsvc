@@ -1,0 +1,340 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""testsvc —— 测试服务 test-svc 的本地控制面（被 opsctl 以子进程方式实际调用）。
+
+它不是 mock：所有命令都在 --root 指定的目录里操作真实的 config.json，
+每次变更原子落盘（临时文件 + os.replace），并向 effects.jsonl 追加效果台账，
+同时在 snapshots/ 与 backups/ 留下可核验的快照与备份。
+
+仅使用 Python 标准库。输出统一为 JSON 回执（人类可读命令除外）。
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import sys
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+
+SERVICE_NAME = "test-svc"
+BASELINE_KEYS = {
+    "timeout_ms": 1000,
+    "rate_limit_qps": 100,
+    "max_replicas": 3,
+    "circuit": "closed",
+}
+
+
+def now_iso() -> str:
+    # 控制台在重放/演练时通过 TESTSVC_CLOCK_NOW 注入虚拟时钟，保证效果台账与审计时间线一致。
+    forced = os.environ.get("TESTSVC_CLOCK_NOW")
+    if forced:
+        return forced
+    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def emit(payload: dict, rc: int = 0) -> int:
+    print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
+    return rc
+
+
+def fail(message: str, rc: int = 3) -> int:
+    print(json.dumps({"ok": False, "error": message}, ensure_ascii=False), file=sys.stderr)
+    return rc
+
+
+def root_paths(root: Path) -> dict[str, Path]:
+    return {
+        "root": root,
+        "config": root / "config.json",
+        "effects": root / "effects.jsonl",
+        "snapshots": root / "snapshots",
+        "backups": root / "backups",
+    }
+
+
+def load_config(root: Path) -> dict:
+    cfg_path = root / "config.json"
+    if not cfg_path.exists():
+        raise FileNotFoundError(f"配置不存在: {cfg_path}（请先执行 testsvc init）")
+    with cfg_path.open("r", encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def atomic_write_json(path: Path, obj: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(obj, fh, ensure_ascii=False, indent=2, sort_keys=True)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def append_effect(root: Path, record: dict) -> None:
+    with (root / "effects.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def effect_seq(root: Path) -> int:
+    effects = root / "effects.jsonl"
+    if not effects.exists():
+        return 1
+    n = 0
+    for line in effects.read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            n += 1
+    return n + 1
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    p = root_paths(Path(args.root))
+    p["snapshots"].mkdir(parents=True, exist_ok=True)
+    p["backups"].mkdir(parents=True, exist_ok=True)
+    if p["config"].exists():
+        cfg = load_config(p["root"])
+        return emit({"ok": True, "already_initialized": True, "service": SERVICE_NAME,
+                     "config_path": str(p["config"]), "config_version": cfg.get("config_version"),
+                     "keys": cfg.get("keys", {})})
+    cfg = {
+        "service": SERVICE_NAME,
+        "config_version": 1,
+        "keys": dict(BASELINE_KEYS),
+        "updated_at": now_iso(),
+        "last_source": "BASELINE",
+    }
+    atomic_write_json(p["config"], cfg)
+    return emit({"ok": True, "initialized": True, "service": SERVICE_NAME,
+                 "config_path": str(p["config"]), "config_version": 1,
+                 "keys": cfg["keys"]})
+
+
+def cmd_show(args: argparse.Namespace) -> int:
+    cfg = load_config(Path(args.root))
+    if args.key:
+        if args.key not in cfg.get("keys", {}):
+            return fail(f"未知配置键: {args.key}")
+        print(json.dumps(cfg["keys"][args.key], ensure_ascii=False))
+        return 0
+    print(json.dumps(cfg, ensure_ascii=False, indent=2, sort_keys=True))
+    return 0
+
+
+def _backup_current(p: dict[str, Path], version: int) -> str:
+    backup = p["backups"] / f"config.v{version:03d}.json"
+    shutil.copyfile(p["config"], backup)
+    return str(backup)
+
+
+def cmd_patch(args: argparse.Namespace) -> int:
+    p = root_paths(Path(args.root))
+    try:
+        patch = json.loads(args.patch)
+    except json.JSONDecodeError as exc:
+        return fail(f"--patch 不是合法 JSON: {exc}")
+    if not isinstance(patch, dict) or not patch:
+        return fail("--patch 必须是非空 JSON 对象")
+
+    cfg = load_config(p["root"])
+    keys = cfg.setdefault("keys", {})
+    unknown = sorted(k for k in patch if k not in keys)
+    if unknown:
+        return fail(f"拒绝写入未知键 {unknown}；服务 {SERVICE_NAME} 的受管键为 {sorted(keys)}")
+
+    old_version = int(cfg.get("config_version", 1))
+    before = dict(keys)
+    backup_path = _backup_current(p, old_version)
+
+    keys.update(patch)
+    new_version = old_version + 1
+    cfg["config_version"] = new_version
+    cfg["updated_at"] = now_iso()
+    cfg["last_source"] = args.source
+    atomic_write_json(p["config"], cfg)
+
+    seq = effect_seq(p["root"])
+    record = {
+        "seq": seq,
+        "type": "patch",
+        "ts": now_iso(),
+        "source": args.source,
+        "note": args.note or "",
+        "patch": patch,
+        "before": before,
+        "after": dict(keys),
+        "version": new_version,
+        "backup": backup_path,
+    }
+    append_effect(p["root"], record)
+    return emit({"ok": True, "command": "patch", "seq": seq, "version": new_version,
+                 "source": args.source, "patch": patch, "before": before, "after": dict(keys),
+                 "config_path": str(p["config"]), "backup": backup_path,
+                 "effect_log": str(p["effects"])})
+
+
+def cmd_snapshot(args: argparse.Namespace) -> int:
+    p = root_paths(Path(args.root))
+    if not p["config"].exists():
+        return fail(f"配置不存在: {p['config']}")
+    tag = "".join(ch if ch.isalnum() or ch in ".-_" else "-" for ch in args.tag).strip("-") or "snap"
+    existing = sorted(p["snapshots"].glob("snap-*.json"))
+    idx = len(existing) + 1
+    dest = p["snapshots"] / f"snap-{idx:03d}-{tag}.json"
+    shutil.copyfile(p["config"], dest)
+    return emit({"ok": True, "command": "snapshot", "path": str(dest), "tag": tag,
+                 "index": idx, "sha256": sha256_file(dest)})
+
+
+def cmd_restore(args: argparse.Namespace) -> int:
+    p = root_paths(Path(args.root))
+    snap_path = Path(args.snapshot)
+    if not snap_path.is_file():
+        return fail(f"快照不存在: {snap_path}")
+    try:
+        snap = json.loads(snap_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        return fail(f"快照不是合法 JSON: {exc}")
+    if "keys" not in snap or not isinstance(snap["keys"], dict):
+        return fail("快照缺少 keys 字段，不是有效配置快照")
+
+    cfg = load_config(p["root"])
+    old_version = int(cfg.get("config_version", 1))
+    before = dict(cfg.get("keys", {}))
+    backup_path = _backup_current(p, old_version)
+
+    # 恢复旧值，但版本号单调递增：恢复本身也是一次新的已生效变更。
+    restored = {
+        "service": SERVICE_NAME,
+        "config_version": old_version + 1,
+        "keys": dict(snap["keys"]),
+        "updated_at": now_iso(),
+        "last_source": args.source,
+        "restored_from": str(snap_path),
+    }
+    atomic_write_json(p["config"], restored)
+
+    seq = effect_seq(p["root"])
+    record = {
+        "seq": seq,
+        "type": "restore",
+        "ts": now_iso(),
+        "source": args.source,
+        "note": args.note or "",
+        "restored_from": str(snap_path),
+        "before": before,
+        "after": dict(restored["keys"]),
+        "version": restored["config_version"],
+        "backup": backup_path,
+    }
+    append_effect(p["root"], record)
+    return emit({"ok": True, "command": "restore", "seq": seq,
+                 "version": restored["config_version"], "source": args.source,
+                 "restored_from": str(snap_path), "before": before,
+                 "after": dict(restored["keys"]), "config_path": str(p["config"]),
+                 "backup": backup_path, "effect_log": str(p["effects"])})
+
+
+def cmd_effects(args: argparse.Namespace) -> int:
+    p = root_paths(Path(args.root))
+    if not p["effects"].exists():
+        print("[]")
+        return 0
+    records = []
+    for line in p["effects"].read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        rec = json.loads(line)
+        if args.source and rec.get("source") != args.source:
+            continue
+        records.append(rec)
+    if args.as_array:
+        print(json.dumps(records, ensure_ascii=False, indent=2, sort_keys=True))
+    else:
+        for rec in records:
+            print(json.dumps(rec, ensure_ascii=False, sort_keys=True))
+    return 0
+
+
+def cmd_health(args: argparse.Namespace) -> int:
+    cfg = load_config(Path(args.root))
+    keys = cfg.get("keys", {})
+    print(f"HEALTHY service={SERVICE_NAME} version=v{cfg.get('config_version')} "
+          f"source={cfg.get('last_source')} keys={json.dumps(keys, ensure_ascii=False, sort_keys=True)}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="testsvc", description="test-svc 测试服务本地控制面（真实配置变更）")
+    parser.add_argument("--root", required=True, help="服务根目录（包含 config.json）")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("init", help="初始化服务目录与基线配置")
+
+    p_show = sub.add_parser("show", help="输出当前已生效配置")
+    p_show.add_argument("--key", help="只输出某个键")
+
+    p_patch = sub.add_parser("patch", help="按 JSON patch 原子修改配置")
+    p_patch.add_argument("--patch", required=True, help='如 \'{"timeout_ms": 2500}\'')
+    p_patch.add_argument("--source", required=True, help="变更来源（CR/回滚单号）")
+    p_patch.add_argument("--note", default="", help="备注")
+
+    p_snap = sub.add_parser("snapshot", help="对当前配置打快照")
+    p_snap.add_argument("--tag", required=True)
+
+    p_restore = sub.add_parser("restore", help="从快照恢复配置")
+    p_restore.add_argument("--snapshot", required=True)
+    p_restore.add_argument("--source", required=True)
+    p_restore.add_argument("--note", default="")
+
+    p_eff = sub.add_parser("effects", help="输出效果台账")
+    p_eff.add_argument("--source", default=None)
+    p_eff.add_argument("--as-array", action="store_true")
+
+    sub.add_parser("health", help="健康检查")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    handlers = {
+        "init": cmd_init,
+        "show": cmd_show,
+        "patch": cmd_patch,
+        "snapshot": cmd_snapshot,
+        "restore": cmd_restore,
+        "effects": cmd_effects,
+        "health": cmd_health,
+    }
+    try:
+        return handlers[args.command](args)
+    except FileNotFoundError as exc:
+        return fail(str(exc))
+    except (OSError, json.JSONDecodeError) as exc:
+        return fail(f"{type(exc).__name__}: {exc}")
+
+
+if __name__ == "__main__":
+    sys.exit(main())
